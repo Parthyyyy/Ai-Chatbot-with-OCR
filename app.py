@@ -1,113 +1,133 @@
+"""Web page for the talking document assistant."""
+
+from __future__ import annotations
+
+import logging
 import os
+import secrets
+import tempfile
 import time
 import uuid
-from datetime import datetime
+from collections.abc import Callable
+from pathlib import Path
 from threading import Lock
-from flask import Flask, render_template, request, jsonify, send_from_directory, session
-from dotenv import load_dotenv
 
 from dotenv import load_dotenv
-load_dotenv()
+from flask import Flask, jsonify, render_template, request, send_from_directory, session
 
-# Import our new separated modules
-from document_processor import EnhancedMultiFormatChatbot
-from audio_service import generate_free_audio
+from assistant import Assistant
+from documents import SUPPORTED, UnreadableFile, read_file
 
-# Setup & Configurations
-load_dotenv()
-app = Flask(__name__)
-app.config['UPLOAD_FOLDER'] = 'uploads'
-app.secret_key = os.getenv('SECRET_KEY', 'add8e6b193e17b39dd36ab85216f2c4c')
+IDLE_SECONDS = 3600
+MAX_VISITORS = 50
+MAX_QUESTION = 1000
+log = logging.getLogger(__name__)
 
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
-os.makedirs(os.path.join(os.getcwd(), "logs"), exist_ok=True)
 
-ALLOWED_EXTENSIONS = {'pdf', 'txt', 'doc', 'docx', 'rtf', 'jpg', 'jpeg', 'png'}
+class Visitors:
+    """One assistant for each visitor, forgotten after an hour without use."""
 
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+    def __init__(self, make: Callable[[], Assistant]):
+        self.make, self.lock = make, Lock()
+        self.open: dict[str, tuple[Assistant, float]] = {}
 
-# --- Session Manager ---
-API_KEY = os.getenv('GOOGLE_API_KEY')
-active_sessions = {}
-session_lock = Lock()
-SESSION_TIMEOUT = 3600  
+    def get(self, visitor: str | None, create: bool = False) -> Assistant | None:
+        with self.lock:
+            now = time.monotonic()
+            oldest_first = sorted(self.open, key=lambda v: self.open[v][1])
+            for other in oldest_first:
+                if now - self.open[other][1] > IDLE_SECONDS or len(self.open) > MAX_VISITORS:
+                    self.open.pop(other)[0].close()
+            if visitor not in self.open:
+                if not create or visitor is None:
+                    return None
+                self.open[visitor] = (self.make(), now)
+            assistant = self.open[visitor][0]
+            self.open[visitor] = (assistant, now)
+            return assistant
 
-def get_user_chatbot(user_id):
-    with session_lock:
-        current_time = time.time()
-        expired_users =[uid for uid, data in active_sessions.items() if current_time - data['last_active'] > SESSION_TIMEOUT]
-        for uid in expired_users:
-            del active_sessions[uid]
-            
-        if user_id not in active_sessions:
-            active_sessions[user_id] = {'bot': EnhancedMultiFormatChatbot(API_KEY), 'last_active': current_time}
-        else:
-            active_sessions[user_id]['last_active'] = current_time
-            
-        return active_sessions[user_id]['bot']
 
-# --- Routes ---
-@app.route('/')
-def index():
-    if 'user_id' not in session:
-        session['user_id'] = str(uuid.uuid4())
-    now = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    session['chat_log_path'] = f"logs/chat_{now}.txt"
-    return render_template("index.html")
+def create_app(make_assistant: Callable[[], Assistant], speak: Callable[[str, str, Path], str | None], audio: Path) -> Flask:
+    """The model and the voice are passed in, so the tests can run without the internet."""
+    app = Flask(__name__)
+    # Without SECRET_KEY, a new one is made at each start and open chats are forgotten.
+    app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(32)
+    app.config.update(SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=20 * 1024 * 1024)
+    visitors = Visitors(make_assistant)
 
-@app.route('/upload', methods=['POST'])
-def upload_files():
-    if 'file' not in request.files: return jsonify({'error': 'No file part'}), 400
-    
-    files = request.files.getlist('file')
-    if not files or all(f.filename=='' for f in files): return jsonify({'error': 'no files selected'}), 400
-    
-    user_chatbot = get_user_chatbot(session.get('user_id'))
-    uploaded_files = []
-    session['uploaded_files'] =[]
-    combined_text = ""
+    @app.get("/")
+    def home():
+        session.setdefault("visitor", uuid.uuid4().hex)
+        return render_template("index.html", types=",".join(sorted(SUPPORTED)))
 
-    for file in files:
-        if allowed_file(file.filename):  
-            filename = str(uuid.uuid4()) + os.path.splitext(file.filename)[1]
-            filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-            file.save(filepath)
-            session['uploaded_files'].append(filepath)
-            uploaded_files.append(filename)
+    @app.get("/health")
+    def health():
+        return jsonify(status="ok")
 
-            user_chatbot.load_file(filepath)
-            combined_text += user_chatbot.extract_text_from_pdf(filepath) + "\n\n"
-            session.modified = True
+    @app.post("/files")
+    def upload():
+        files = [f for f in request.files.getlist("file") if f.filename]
+        if not files:
+            return jsonify(error="Choose a file first."), 400
+        added, problems = [], []
+        for file in files:
+            name = Path(file.filename.replace("\\", "/")).name[:120]
+            with tempfile.TemporaryDirectory() as folder:  # the file itself is not kept
+                path = Path(folder) / f"upload{Path(name).suffix.lower()}"
+                file.save(path)
+                try:
+                    text = read_file(path)
+                    visitors.get(session.setdefault("visitor", uuid.uuid4().hex), create=True).add(name, text)
+                    added.append(name)
+                except UnreadableFile as error:
+                    problems.append(f"{name}: {error}")
+                except Exception:
+                    log.exception("Adding a file failed")
+                    problems.append(f"{name}: the AI service didn't answer. Check the key and try again.")
+        return jsonify(added=added, problems=problems), 200 if added else 422
 
-    if uploaded_files:
-        user_chatbot.load_combined_text(combined_text)
-        return jsonify({'success': True, 'message': f'{len(uploaded_files)} files uploaded', 'files': uploaded_files, 'ready': True}), 200
-    return jsonify({'error': 'No valid files uploaded'}), 400
+    @app.post("/questions")
+    def ask():
+        data = request.get_json(silent=True) or {}
+        question = str(data.get("question", "")).strip()
+        if not question or len(question) > MAX_QUESTION:
+            return jsonify(error=f"Write a question of up to {MAX_QUESTION} characters."), 400
+        assistant = visitors.get(session.get("visitor"))
+        if assistant is None or not assistant.files:
+            return jsonify(error="Add a document first."), 409
+        try:
+            answer = assistant.ask(question)
+        except Exception:
+            log.exception("The model failed")
+            return jsonify(error="The AI service didn't answer. Try again in a moment."), 502
+        sound = speak(answer, str(data.get("voice", "female")), audio) if data.get("sound", True) else None
+        return jsonify(answer=answer, audio=f"/audio/{sound}" if sound else None)
 
-@app.route('/ask', methods=['POST'])
-def ask_question():
-    data = request.get_json()
-    question, mute, gender = data.get('question'), data.get('mute', False), data.get('gender', 'male')
+    @app.get("/audio/<name>")
+    def sound_file(name: str):
+        return send_from_directory(audio, name, mimetype="audio/mpeg")
 
-    if not question: return jsonify({'error': 'No question provided'}), 400
-    if not session.get('uploaded_files'): return jsonify({'error': 'Please upload a file first'}), 400
-    
-    try:
-        user_chatbot = get_user_chatbot(session.get('user_id'))
-        response_text = user_chatbot.ask_question(question)
-        
-        # Free Neural TTS logic
-        audio_url = generate_free_audio(response_text, gender) if not mute else None
-            
-        return jsonify({'response': response_text, 'audio_url': audio_url})
-    
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    @app.errorhandler(413)
+    def too_large(_error):
+        return jsonify(error="Files can be up to 20 MB together."), 413
 
-@app.route('/static/<path:filename>')
-def serve_static(filename):
-    return send_from_directory('static', filename)
+    return app
+
+
+def main() -> None:
+    from waitress import serve
+
+    from assistant import gemini
+    from speech import speak
+
+    load_dotenv()
+    logging.basicConfig(level=logging.INFO)
+    gemini()  # stops here with a clear message when the key is missing
+    host, port = os.getenv("HOST", "127.0.0.1"), int(os.getenv("PORT", "5002"))
+    print(f"Open http://localhost:{port}")
+    audio = Path(tempfile.gettempdir()) / "document-assistant-audio"
+    serve(create_app(lambda: Assistant(*gemini()), speak, audio), host=host, port=port)
+
 
 if __name__ == "__main__":
-    app.run(host='0.0.0.0', port=int(os.getenv('PORT', 5002)), debug=True)
+    main()

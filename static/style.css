@@ -1,0 +1,19 @@
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: flex; font: 16px/1.55 system-ui, sans-serif; color: #241a2e; background: #f4f1f6; }
+aside { width: 21rem; padding: 1.25rem; background: #3a2150; color: #fff; display: flex; flex-direction: column; gap: 1rem; overflow-y: auto; }
+h1 { font-size: 1.25rem; line-height: 1.25; margin: 0; }
+#avatar { height: 17rem; flex: none; border-radius: 10px; overflow: hidden; background: radial-gradient(circle at 50% 30%, #8d68ad, #54316f); } #avatar canvas { display: block; }
+.row { display: flex; justify-content: space-between; align-items: center; } select, input, button { font: inherit; }
+select { padding: .3rem .5rem; border-radius: 5px; }
+.drop { display: grid; padding: 1rem; border: 2px dashed #b99bd0; border-radius: 10px; cursor: pointer; } .drop.over, .drop:hover { background: #4b2c66; }
+.drop input { margin-top: .6rem; max-width: 100%; font-size: .9rem; }
+ul { margin: 0; padding-left: 1.1rem; overflow-wrap: anywhere; }
+main { flex: 1; min-width: 0; max-width: 52rem; margin: 0 auto; padding: 1.25rem; display: flex; flex-direction: column; }
+#chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: .8rem; padding-bottom: 1rem; }
+#chat p { margin: 0; padding: .8rem 1rem; border-radius: 10px; max-width: 85%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.question { align-self: flex-end; background: #ddcbea; } .answer { background: #fff; } .note { color: #65566f; } .error { background: #fadfd9; color: #7a1f0f; }
+form { display: grid; grid-template-columns: 1fr auto; gap: .4rem .6rem; } form label { grid-column: 1 / -1; font-weight: 600; }
+#question { padding: .65rem .8rem; border: 1px solid #9a87a8; border-radius: 6px; min-width: 0; }
+button { font-weight: 600; padding: .6rem 1.2rem; border: 0; border-radius: 6px; background: #6b3a92; color: #fff; cursor: pointer; } button:hover { background: #55297a; } button:disabled { opacity: .55; }
+:focus-visible { outline: 3px solid #e59a1c; outline-offset: 2px; }
+@media (max-width: 760px) { body { flex-direction: column; height: auto; min-height: 100vh; } aside { width: 100%; } #avatar { height: 12rem; } main { width: 100%; } #chat { min-height: 40vh; } }
