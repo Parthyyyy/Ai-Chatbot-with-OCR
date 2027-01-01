@@ -1,35 +1,35 @@
-name: Python App CI
-
+name: CI
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
+permissions:
+  contents: read
 
 jobs:
-  build-and-test:
+  test:
     runs-on: ubuntu-latest
-
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v3
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest -q
 
-    - name: Set up Python 3.10
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.10'
-        cache: 'pip'
-
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-
-    - name: Run Tests with Pytest
-      env:
-        GOOGLE_API_KEY: "dummy_test_key"
-        SECRET_KEY: "dummy_secret_key"
-      run: |
-        PYTHONPATH=. python -m pytest tests/
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image and check that it answers
+        run: |
+          docker build -t app .
+          docker run -d --name app -p 5002:5002 -e GOOGLE_API_KEY=not-a-real-key app
+          for i in $(seq 30); do curl -fs localhost:5002/health && exit 0; sleep 1; done
+          docker logs app; exit 1
